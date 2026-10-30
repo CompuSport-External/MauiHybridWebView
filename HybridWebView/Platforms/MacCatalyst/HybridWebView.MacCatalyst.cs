@@ -19,5 +19,11 @@ namespace HybridWebView
 
             PlatformWebView.LoadRequest(request);
         }
+
+        public partial Task ClearCacheAsync()
+        {
+            var dataStore = PlatformWebView.Configuration?.WebsiteDataStore ?? WKWebsiteDataStore.DefaultDataStore;
+            return dataStore.RemoveDataOfTypesAsync(WKWebsiteDataStore.AllWebsiteDataTypes, NSDate.DistantPast);
+        }
     }
 }

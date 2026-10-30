@@ -28,6 +28,15 @@ namespace HybridWebView
             PlatformWebView.Source = new Uri(new Uri(url).ToString());
         }
 
+        public partial async Task ClearCacheAsync()
+        {
+            if (PlatformWebView.CoreWebView2?.Profile is null)
+            {
+                return;
+            }
+
+            await PlatformWebView.CoreWebView2.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.DiskCache);
+        }
 
         private protected static string GetHeaderString(string contentType, int contentLength) =>
 $@"Content-Type: {contentType}

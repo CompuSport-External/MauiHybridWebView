@@ -87,6 +87,12 @@ namespace HybridWebView
     public partial Task ClearAllCookiesAsync() => throw null!;
 #endif
 
+        public partial Task ClearCacheAsync();
+
+#if !ANDROID && !IOS && !MACCATALYST && !WINDOWS
+        public partial Task ClearCacheAsync() => throw null!;
+#endif
+
         /// <summary>
         /// Invokes a JavaScript method named <paramref name="methodName"/> and optionally passes in the parameter values specified
         /// by <paramref name="paramValues"/> by JSON-encoding each one.

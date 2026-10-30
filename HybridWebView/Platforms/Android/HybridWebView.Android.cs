@@ -92,6 +92,16 @@ namespace HybridWebView
             return Task.CompletedTask;
         }
 
+        public partial Task ClearCacheAsync()
+        {
+            if (Handler?.PlatformView is AWebView platformWebView)
+            {
+                platformWebView.ClearCache(true);
+            }
+
+            return Task.CompletedTask;
+        }
+
         private sealed class HybridWebViewJavaScriptInterface : Java.Lang.Object
         {
             private readonly HybridWebView _hybridWebView;

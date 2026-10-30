@@ -23,7 +23,11 @@ namespace HybridWebView
             config.WebsiteDataStore = WKWebsiteDataStore.DefaultDataStore;
 
             var platformView = new MauiWKWebView(RectangleF.Empty, this, config);
-            //platformView.NavigationDelegate = new CSMauiWebViewNavigationDelegate(this);
+
+            // Wrap MAUI's navigation delegate so we can recover when the WKWebView's WebContent
+            // process is terminated (commonly by iOS jetsam under memory-highwater, e.g. fast pinch-zoom
+            // on large/canvas-heavy pages). Without this, WebKit silently reloads the page on its own.
+// platformView.NavigationDelegate = new WebContentTerminationHandlingNavigationDelegate(platformView.NavigationDelegate);
 
             if (OperatingSystem.IsMacCatalystVersionAtLeast(major: 13, minor: 3) ||
                 OperatingSystem.IsIOSVersionAtLeast(major: 16, minor: 4))
@@ -35,9 +39,68 @@ namespace HybridWebView
             return platformView;
         }
 
-        private void MessageReceived(Uri uri, string message)
+        private void MessageReceived(Uri? uri, string message)
         {
             ((HybridWebView)VirtualView).OnMessageReceived(message);
+        }
+
+        // Forwards every WKNavigationDelegate callback to the delegate MauiWKWebView already installed,
+        // but also implements webViewWebContentProcessDidTerminate: so we can react to WebContent crashes
+        // (typically iOS jetsam memory-highwater kills) instead of letting WebKit silently auto-reload.
+        private sealed class WebContentTerminationHandlingNavigationDelegate : WKNavigationDelegate
+        {
+            private readonly IWKNavigationDelegate? _inner;
+
+            public WebContentTerminationHandlingNavigationDelegate(IWKNavigationDelegate? inner)
+            {
+                _inner = inner;
+            }
+
+            [Export("webViewWebContentProcessDidTerminate:")]
+            public void WebViewWebContentProcessDidTerminate(WKWebView webView)
+            {
+                Console.WriteLine("[iOS WebView] WebContent process terminated (likely iOS jetsam / memory-highwater). Reloading.");
+                webView.Reload();
+            }
+
+            public override void DidStartProvisionalNavigation(WKWebView webView, WKNavigation navigation)
+                => _inner?.DidStartProvisionalNavigation(webView, navigation);
+
+            public override void DidCommitNavigation(WKWebView webView, WKNavigation navigation)
+                => _inner?.DidCommitNavigation(webView, navigation);
+
+            public override void DidFinishNavigation(WKWebView webView, WKNavigation navigation)
+                => _inner?.DidFinishNavigation(webView, navigation);
+
+            public override void DidFailNavigation(WKWebView webView, WKNavigation navigation, NSError error)
+                => _inner?.DidFailNavigation(webView, navigation, error);
+
+            public override void DidFailProvisionalNavigation(WKWebView webView, WKNavigation navigation, NSError error)
+                => _inner?.DidFailProvisionalNavigation(webView, navigation, error);
+
+            public override void DecidePolicy(WKWebView webView, WKNavigationAction navigationAction, Action<WKNavigationActionPolicy> decisionHandler)
+            {
+                if (_inner is not null)
+                    _inner.DecidePolicy(webView, navigationAction, decisionHandler);
+                else
+                    decisionHandler(WKNavigationActionPolicy.Allow);
+            }
+
+            public override void DecidePolicy(WKWebView webView, WKNavigationResponse navigationResponse, Action<WKNavigationResponsePolicy> decisionHandler)
+            {
+                if (_inner is not null)
+                    _inner.DecidePolicy(webView, navigationResponse, decisionHandler);
+                else
+                    decisionHandler(WKNavigationResponsePolicy.Allow);
+            }
+
+            public override void DidReceiveAuthenticationChallenge(WKWebView webView, NSUrlAuthenticationChallenge challenge, Action<NSUrlSessionAuthChallengeDisposition, NSUrlCredential> completionHandler)
+            {
+                if (_inner is not null)
+                    _inner.DidReceiveAuthenticationChallenge(webView, challenge, completionHandler);
+                else
+                    completionHandler(NSUrlSessionAuthChallengeDisposition.PerformDefaultHandling, null!);
+            }
         }
 
         public class CustomNavigationDelegate : WKNavigationDelegate
@@ -163,67 +226,135 @@ namespace HybridWebView
                     return;
                 }
 
-                // Only surface main-frame navigations
-                var targetFrame = navigationAction.TargetFrame;
-                bool isMainFrame = targetFrame?.MainFrame ?? true; // null sometimes means new window; treat as main-frame
-
-                var request = navigationAction.Request;
-                var url = request?.Url;
-                var abs = url?.AbsoluteString ?? string.Empty;
-                var scheme = url?.Scheme ?? string.Empty;
-
-                // Internal/placeholder navigations we should allow but *not* notify about
-                bool isInternalNav =
-                    string.Equals(abs, "about:blank", StringComparison.OrdinalIgnoreCase) ||
-                    abs.StartsWith("about:srcdoc", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(scheme, "blob", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(scheme, "data", StringComparison.OrdinalIgnoreCase);
-
-                // If it's not the main frame OR it's an internal URL (like about:blank), just allow and exit early
-                if (!isMainFrame || isInternalNav)
+                try
                 {
+                    // Only surface main-frame navigations
+                    bool isMainFrame = TryIsMainFrame(navigationAction); // null sometimes means new window; treat as main-frame
+
+                    var request = TryGetRequest(navigationAction);
+                    var abs = TryGetAbsoluteString(request);
+                    if (string.IsNullOrEmpty(abs))
+                        abs = webView?.Url?.AbsoluteString ?? string.Empty;
+
+                    var scheme = TryGetScheme(request);
+
+                    // Internal/placeholder navigations we should allow but *not* notify about
+                    bool isInternalNav =
+                        string.Equals(abs, "about:blank", StringComparison.OrdinalIgnoreCase) ||
+                        abs.StartsWith("about:srcdoc", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(scheme, "blob", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(scheme, "data", StringComparison.OrdinalIgnoreCase);
+
+                    // If it's not the main frame OR it's an internal URL (like about:blank), just allow and exit early
+                    if (!isMainFrame || isInternalNav)
+                    {
+                        decisionHandler.Invoke(WKNavigationActionPolicy.Allow);
+                        return;
+                    }
+
+                    var navEvent = WebNavigationEvent.NewPage;
+
+                    switch (navigationAction.NavigationType)
+                    {
+                        case WKNavigationType.LinkActivated:
+                            navEvent = WebNavigationEvent.NewPage;
+
+                            // If target is null, WebKit wants a new window; load into this webview instead
+                            if (navigationAction.TargetFrame == null && request != null)
+                            {
+                                try
+                                {
+                                    webView?.LoadRequest(request);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Console.WriteLine($"[iOS WebView] LoadRequest failed in DecidePolicy: {ex.Message}");
+                                }
+                            }
+                            break;
+
+                        case WKNavigationType.FormSubmitted:
+                        case WKNavigationType.FormResubmitted:
+                            navEvent = WebNavigationEvent.NewPage;
+                            break;
+
+                        case WKNavigationType.BackForward:
+                            navEvent = CurrentNavigationEvent;
+                            break;
+
+                        case WKNavigationType.Reload:
+                            navEvent = WebNavigationEvent.Refresh;
+                            break;
+
+                        case WKNavigationType.Other:
+                            navEvent = WebNavigationEvent.NewPage;
+                            break;
+                    }
+
+                    _lastEvent = navEvent;
+
+                    bool cancel = virtualView.Navigating(navEvent, abs);
+                    decisionHandler(cancel ? WKNavigationActionPolicy.Cancel : WKNavigationActionPolicy.Allow);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[iOS WebView] DecidePolicy exception (fallback Allow): {ex}");
                     decisionHandler.Invoke(WKNavigationActionPolicy.Allow);
-                    return;
                 }
-
-                var navEvent = WebNavigationEvent.NewPage;
-
-                switch (navigationAction.NavigationType)
-                {
-                    case WKNavigationType.LinkActivated:
-                        navEvent = WebNavigationEvent.NewPage;
-
-                        // If target is null, WebKit wants a new window; load into this webview instead
-                        if (navigationAction.TargetFrame == null && request != null)
-                            webView?.LoadRequest(request);
-                        break;
-
-                    case WKNavigationType.FormSubmitted:
-                    case WKNavigationType.FormResubmitted:
-                        navEvent = WebNavigationEvent.NewPage;
-                        break;
-
-                    case WKNavigationType.BackForward:
-                        navEvent = CurrentNavigationEvent;
-                        break;
-
-                    case WKNavigationType.Reload:
-                        navEvent = WebNavigationEvent.Refresh;
-                        break;
-
-                    case WKNavigationType.Other:
-                        navEvent = WebNavigationEvent.NewPage;
-                        break;
-                }
-
-                _lastEvent = navEvent;
-
-                var lastUrl = abs;
-                bool cancel = virtualView.Navigating(navEvent, lastUrl);
-
-                decisionHandler(cancel ? WKNavigationActionPolicy.Cancel : WKNavigationActionPolicy.Allow);
             }
 
+
+            static bool TryIsMainFrame(WKNavigationAction navigationAction)
+            {
+                try
+                {
+                    return navigationAction?.TargetFrame?.MainFrame ?? true;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[iOS WebView] Failed to read TargetFrame/MainFrame: {ex.Message}");
+                    return true;
+                }
+            }
+
+            static NSUrlRequest? TryGetRequest(WKNavigationAction navigationAction)
+            {
+                try
+                {
+                    return navigationAction?.Request;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[iOS WebView] Failed to read navigationAction.Request: {ex.Message}");
+                    return null;
+                }
+            }
+
+            static string TryGetAbsoluteString(NSUrlRequest? request)
+            {
+                try
+                {
+                    return request?.Url?.AbsoluteString ?? string.Empty;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[iOS WebView] Failed to read request.Url.AbsoluteString: {ex.Message}");
+                    return string.Empty;
+                }
+            }
+
+            static string TryGetScheme(NSUrlRequest? request)
+            {
+                try
+                {
+                    return request?.Url?.Scheme ?? string.Empty;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[iOS WebView] Failed to read request.Url.Scheme: {ex.Message}");
+                    return string.Empty;
+                }
+            }
 
             string GetCurrentUrl()
             {
@@ -252,19 +383,16 @@ namespace HybridWebView
 
         private sealed class WebViewScriptMessageHandler : NSObject, IWKScriptMessageHandler
         {
-            private Action<Uri, string> _messageReceivedAction;
+            private readonly Action<Uri?, string> _messageReceivedAction;
 
-            public WebViewScriptMessageHandler(Action<Uri, string> messageReceivedAction)
+            public WebViewScriptMessageHandler(Action<Uri?, string> messageReceivedAction)
             {
                 _messageReceivedAction = messageReceivedAction ?? throw new ArgumentNullException(nameof(messageReceivedAction));
             }
 
             public void DidReceiveScriptMessage(WKUserContentController userContentController, WKScriptMessage message)
             {
-                if (message is null)
-                {
-                    throw new ArgumentNullException(nameof(message));
-                }
+                ArgumentNullException.ThrowIfNull(message);
                 _messageReceivedAction(null, ((NSString)message.Body).ToString());
             }
         }
