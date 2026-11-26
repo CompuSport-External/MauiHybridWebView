@@ -7,8 +7,6 @@ namespace HybridWebView
 {
     partial class HybridWebView
     {
-        private HybridWebViewJavaScriptInterface? _javaScriptInterface;
-
         private AWebView PlatformWebView => (AWebView)Handler?.PlatformView!;
 
 
@@ -34,11 +32,7 @@ namespace HybridWebView
             //Fixe accessibility size increase
             PlatformWebView.Settings.TextZoom = 100;
 
-            if (_javaScriptInterface == null)
-            {
-                _javaScriptInterface = new HybridWebViewJavaScriptInterface(this);
-            }
-            PlatformWebView.AddJavascriptInterface(_javaScriptInterface, "hybridWebViewHost");
+            PlatformWebView.AddJavascriptInterface(new HybridWebViewJavaScriptInterface(this, PlatformWebView), "hybridWebViewHost");
 
             Android.Webkit.CookieManager.Instance?.SetAcceptCookie(true);
             Android.Webkit.CookieManager.Instance?.SetAcceptThirdPartyCookies(PlatformWebView, true);
@@ -104,18 +98,23 @@ namespace HybridWebView
 
         private sealed class HybridWebViewJavaScriptInterface : Java.Lang.Object
         {
-            private readonly HybridWebView _hybridWebView;
+            private readonly WeakReference<HybridWebView> _webView;
+            private readonly WeakReference<AWebView> _platformView;
 
-            public HybridWebViewJavaScriptInterface(HybridWebView hybridWebView)
+            public HybridWebViewJavaScriptInterface(HybridWebView webView, AWebView platformView)
             {
-                _hybridWebView = hybridWebView;
+                _webView = new(webView);
+                _platformView = new(platformView);
             }
 
             [JavascriptInterface]
             [Export("sendMessage")]
             public void SendMessage(string message)
             {
-                _hybridWebView.OnMessageReceived(message);
+                if (_webView.TryGetTarget(out var web) && _platformView.TryGetTarget(out var platformView) &&
+                    web.Handler is IElementHandler handler && handler is not HybridWebViewHandler { RendererGone: true } &&
+                    ReferenceEquals(handler.PlatformView, platformView))
+                    web.OnMessageReceived(message);
             }
         }
     }
