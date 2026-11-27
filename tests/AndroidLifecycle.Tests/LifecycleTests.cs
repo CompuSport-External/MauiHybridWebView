@@ -6,6 +6,58 @@ namespace HybridWebView.Tests;
 public class LifecycleTests
 {
     [Fact]
+    public void RemappingAnAttachedWebViewPreservesTheNavigatedPage()
+    {
+        const string start = "https://example.test/start";
+        const string scorecard = "https://example.test/scorecard/42";
+        var web = new HybridWebView { StartPath = start };
+        var initialized = new List<object>();
+        web.HybridWebViewInitialized += (_, e) => initialized.Add(e.WebView);
+        var handler = new HybridWebViewHandler();
+        var native = handler.Attach(web);
+        web.Navigate(scorecard);
+
+        // CSNativeApp sets StartPath and leaves Source unset. Mapping the retained
+        // handler again must neither restart the app nor reload its current URL.
+        handler.ApplyMappings(web);
+
+        Assert.Equal(new[] { start, scorecard }, web.Loads);
+        Assert.Null(web.Source);
+        Assert.Same(handler, web.Handler);
+        Assert.Same(native, handler.PlatformView);
+        Assert.Same(native, Assert.Single(initialized));
+        Assert.Equal(0, native.TimesDestroyed);
+    }
+
+    [Fact]
+    public void CurrentClientAllowsLinkNavigationAfterRemappingAndRetiredClientIgnoresIt()
+    {
+        const string link = "https://example.test/results";
+        var request = new LinkRequest(new Uri(link));
+        var web = new HybridWebView { StartPath = "https://example.test/start" };
+        var handler = new HybridWebViewHandler();
+        var native = handler.Attach(web);
+        handler.ApplyMappings(web);
+
+        var client = Assert.IsType<AndroidHybridWebViewClient>(native.Client);
+        Assert.False(client.ShouldOverrideUrlLoading(native, request));
+        client.OnPageStarted(native, link, null);
+        client.OnPageFinished(native, link);
+
+        handler.DisconnectHandler();
+        Assert.True(client.ShouldOverrideUrlLoading(native, request));
+        client.OnPageStarted(native, link, null);
+        client.OnPageFinished(native, link);
+        Assert.Equal(new[] { link }, client.Started);
+        Assert.Equal(new[] { link }, client.Finished);
+    }
+
+    private sealed record LinkRequest(Uri Url) : Android.Webkit.IWebResourceRequest
+    {
+        public bool IsForMainFrame => true;
+    }
+
+    [Fact]
     public void RepeatedMappingKeepsBothClientsAndBoundSource()
     {
         var web = new HybridWebView { Source = new object() };

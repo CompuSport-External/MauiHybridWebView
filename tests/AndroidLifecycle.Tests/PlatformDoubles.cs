@@ -53,10 +53,14 @@ namespace Microsoft.Maui.Handlers
             PlatformView = native;
             VirtualView = view;
             view.Handler = this;
-            foreach (var map in ((PropertyMapper<IWebView, IWebViewHandler>)_mapper).Values)
-                map(this, view);
+            ApplyMappings(view);
             view.NotifyHandlerChanged();
             return native;
+        }
+        public void ApplyMappings(WebView view)
+        {
+            foreach (var map in ((PropertyMapper<IWebView, IWebViewHandler>)_mapper).Values)
+                map(this, view);
         }
         public void DisconnectHandler()
         {
