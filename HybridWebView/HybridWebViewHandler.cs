@@ -1,6 +1,4 @@
 ﻿using Microsoft.Maui.Handlers;
-using Microsoft.Maui.Platform;
-using System.Reflection;
 
 namespace HybridWebView
 {
@@ -24,127 +22,58 @@ namespace HybridWebView
         }
 
 #if ANDROID
-
-        private static Android.Webkit.WebView? _platformWebView;
-        public bool IsRestoringState { get; private set; }   // changed to public for external readiness checks
-        internal void FinishRestore() => IsRestoringState = false; // called by client
+        [Obsolete("Each Android handler now owns a fresh native WebView.")]
+        public bool IsRestoringState => false;
 
         private AndroidHybridWebViewClient? _client;
         private HybridWebChromeClient? _chromeClient;
+        internal bool RendererGone { get; set; }
 
         protected override Android.Webkit.WebView CreatePlatformView()
         {
-            if (_platformWebView != null)
-            {
-                (_platformWebView.Parent as Android.Views.ViewGroup)?.RemoveView(_platformWebView);
-                var handlerField = typeof(MauiWebView).GetField("_handler", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.FlattenHierarchy);
-                handlerField?.SetValue(_platformWebView, this);
-                IsRestoringState = true;
-                return _platformWebView;
-            }
-            _platformWebView = base.CreatePlatformView(); // let base create the view
+            RendererGone = false;
+            var view = base.CreatePlatformView();
             if (OperatingSystem.IsAndroidVersionAtLeast(23) && Context?.ApplicationInfo?.Flags.HasFlag(Android.Content.PM.ApplicationInfoFlags.HardwareAccelerated) == false)
-            {
-                _platformWebView.SetLayerType(Android.Views.LayerType.Software, null);
-            }
-            return _platformWebView;
-        }
-
-        WebViewSource? _cachedSource;     // keep it so databinding isn’t broken
-        string _cachedStartPath;
-
-        public override void SetVirtualView(IView view)
-        {
-            bool reattach = _platformWebView != null;   // we’re re-using the old WebView
-
-            if (reattach && view is HybridWebView wv)
-            {
-                _cachedSource = wv.Source;  // remember the original value
-                _cachedStartPath = wv.StartPath;
-                wv.Source = null;       // hide it from ProcessSourceWhenReady
-                wv.StartPath = string.Empty;
-            }
-
-            base.SetVirtualView(view);      // MAUI won’t try to navigate
-
-            if (reattach && view is HybridWebView wv2)
-            {
-                //wv2.Source = _cachedSource;  // Can't reset the Source since it navigates
-                wv2.StartPath = _cachedStartPath;
-            }
-        }
-
-        protected override void ConnectHandler(Android.Webkit.WebView platformView)
-        {
-            base.ConnectHandler(platformView);
-        }
-
-        private static bool TryGetPlatformView(IWebViewHandler handler, out Android.Webkit.WebView platformView)
-        {
-            try
-            {
-                platformView = handler.PlatformView
-                    ?? throw new InvalidOperationException("PlatformView cannot be null.");
-                return true;
-            }
-            catch (InvalidOperationException ioe) when (ioe.Message?.Contains("PlatformView cannot be null", StringComparison.OrdinalIgnoreCase) == true)
-            {
-                platformView = null!;
-                return false;
-            }
+                view.SetLayerType(Android.Views.LayerType.Software, null);
+            return view;
         }
 
         public static void MapHybridWebViewClient(IWebViewHandler handler, IWebView webView)
         {
-            if (handler is not HybridWebViewHandler platformHandler || !TryGetPlatformView(handler, out var platformView))
-                return;
-
-            if (platformHandler._client is AndroidHybridWebViewClient existing)
+            if (handler is HybridWebViewHandler owner && !owner.RendererGone && owner._client == null &&
+                ((IElementHandler)owner).PlatformView is Android.Webkit.WebView view)
             {
-                // --- 1. update the strong reference inside our own class
-                typeof(AndroidHybridWebViewClient)
-                   .GetField("_handler", BindingFlags.NonPublic | BindingFlags.Instance)!
-                   .SetValue(existing, platformHandler);
-
-                // --- 2. update the weak reference inside the base class
-                typeof(MauiWebViewClient)
-                   .GetField("_handler", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy)!
-                   .SetValue(existing, new WeakReference<WebViewHandler?>(platformHandler));
-
-                return; // client already present, nothing else to do
+                owner._client = new AndroidHybridWebViewClient(owner);
+                view.SetWebViewClient(owner._client);
             }
-
-            // Otherwise attach a fresh client (first time only)
-            var client = new AndroidHybridWebViewClient(platformHandler);
-            platformView.SetWebViewClient(client);
-            platformHandler._client = client;
-
-            // wire the base-class field once
-            typeof(MauiWebViewClient)
-               .GetField("_handler", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy)!
-               .SetValue(client, new WeakReference<WebViewHandler?>(platformHandler));
         }
 
         public static void MapHybridWebChromeClient(IWebViewHandler handler, IWebView webView)
         {
-            if (handler is not HybridWebViewHandler platformHandler || !TryGetPlatformView(handler, out var platformView))
-                return;
-
-            if (platformHandler._chromeClient is null)
+            if (handler is HybridWebViewHandler owner && !owner.RendererGone && owner._chromeClient == null &&
+                ((IElementHandler)owner).PlatformView is Android.Webkit.WebView view)
             {
-                platformHandler._chromeClient = new HybridWebChromeClient(platformHandler);
-                platformView.SetWebChromeClient(platformHandler._chromeClient);
-            }
-            else if (handler is WebViewHandler viewHandler)
-            {
-                var handlerField = typeof(Android.Webkit.WebChromeClient).GetField("_handler", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.FlattenHierarchy);
-                handlerField?.SetValue(platformHandler._chromeClient, viewHandler);
+                owner._chromeClient = new HybridWebChromeClient(owner);
+                view.SetWebChromeClient(owner._chromeClient);
             }
         }
 
         protected override void DisconnectHandler(Android.Webkit.WebView platformView)
         {
-            (platformView.Parent as Android.Views.ViewGroup)?.RemoveView(platformView);
+            _client = null;
+            // MAUI only unregisters chrome callbacks during its API 26+ normal teardown.
+            _chromeClient?.UnregisterCallbacks();
+            _chromeClient = null;
+            if (RendererGone)
+            {
+                // MAUI's ordinary teardown calls StopLoading, which requires a live renderer.
+                (platformView.Parent as Android.Views.ViewGroup)?.RemoveView(platformView);
+                platformView.Destroy();
+                return;
+            }
+
+            platformView.RemoveJavascriptInterface("hybridWebViewHost");
+            base.DisconnectHandler(platformView);
         }
 #endif
     }

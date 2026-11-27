@@ -55,7 +55,16 @@ namespace HybridWebView
         {
             base.OnHandlerChanged();
 
+            var initializingHandler = Handler;
+#if ANDROID
+            _isInitialized = false;
+#endif
+            if (initializingHandler == null)
+                return;
+
             await InitializeHybridWebView();
+            if (!ReferenceEquals(Handler, initializingHandler))
+                return;
 
             HybridWebViewInitialized?.Invoke(this, new HybridWebViewInitializedEventArgs()
             {
@@ -64,10 +73,14 @@ namespace HybridWebView
 #endif
             });
 
-            if (!_isInitialized)
+            if (!_isInitialized && ReferenceEquals(Handler, initializingHandler))
             {
                 _isInitialized = true;
-                Navigate(StartPath);
+#if ANDROID
+                // MAUI maps a bound Source when it attaches the new native view.
+                if (Source == null)
+#endif
+                    Navigate(StartPath);
             }
         }
 
